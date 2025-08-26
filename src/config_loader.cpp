@@ -44,6 +44,18 @@ bool loadConfigFromFile(const std::string& path, ServerConfig& cfg, std::string&
       cfg.aof.dir = val;
     } else if (key == "aof.filename") {
       cfg.aof.filename = val;
+    } else if (key == "aof.batch_bytes") {
+      try { cfg.aof.batch_bytes = static_cast<size_t>(std::stoull(val)); }
+      catch (...) { err = "invalid aof.batch_bytes at line " + std::to_string(lineno); return false; }
+    } else if (key == "aof.batch_wait_us") {
+      try { cfg.aof.batch_wait_us = std::stoi(val); }
+      catch (...) { err = "invalid aof.batch_wait_us at line " + std::to_string(lineno); return false; }
+    } else if (key == "aof.prealloc_bytes") {
+      try { cfg.aof.prealloc_bytes = static_cast<size_t>(std::stoull(val)); }
+      catch (...) { err = "invalid aof.prealloc_bytes at line " + std::to_string(lineno); return false; }
+    } else if (key == "aof.sync_interval_ms") {
+      try { cfg.aof.sync_interval_ms = std::stoi(val); }
+      catch (...) { err = "invalid aof.sync_interval_ms at line " + std::to_string(lineno); return false; }
     } else if (key == "rdb.enabled") {
       cfg.rdb.enabled = (val == "1" || val == "true" || val == "yes");
     } else if (key == "rdb.dir") {

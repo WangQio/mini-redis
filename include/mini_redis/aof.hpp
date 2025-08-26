@@ -4,6 +4,11 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <chrono>
 
 #include "mini_redis/config.hpp"
 
@@ -34,6 +39,21 @@ class AofLogger {
   AofOptions opts_;
   std::atomic<bool> running_{false};
   int timer_fd_ = -1;  // used for everysec fsync
+
+  // async writer
+  struct AofItem { std::string data; long long seq; };
+  std::thread writer_thread_;
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::condition_variable cv_commit_;
+  std::deque<AofItem> queue_;
+  std::atomic<bool> stop_{false};
+  size_t pending_bytes_ = 0;
+  std::chrono::steady_clock::time_point last_sync_tp_{std::chrono::steady_clock::now()};
+  std::atomic<long long> seq_gen_{0};
+  long long last_synced_seq_ = 0;
+
+  void writerLoop();
 };
 
 // helpers

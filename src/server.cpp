@@ -96,7 +96,7 @@ int Server::setupListen() {
 int Server::setupEpoll() {
   epoll_fd_ = epoll_create1(0);
   if (epoll_fd_ < 0) { std::perror("epoll_create1"); return -1; }
-  if (add_epoll(epoll_fd_, listen_fd_, EPOLLIN) < 0) { std::perror("epoll_ctl add"); return -1; }
+  if (add_epoll(epoll_fd_, listen_fd_, EPOLLIN | EPOLLET) < 0) { std::perror("epoll_ctl add"); return -1; }
   // setup periodic timer for active expire scan
   timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
   if (timer_fd_ < 0) { std::perror("timerfd_create"); return -1; }
@@ -104,7 +104,7 @@ int Server::setupEpoll() {
   its.it_interval.tv_sec = 0; its.it_interval.tv_nsec = 200 * 1000 * 1000; // 200ms
   its.it_value = its.it_interval;
   if (timerfd_settime(timer_fd_, 0, &its, nullptr) < 0) { std::perror("timerfd_settime"); return -1; }
-  if (add_epoll(epoll_fd_, timer_fd_, EPOLLIN) < 0) { std::perror("epoll_ctl add timer"); return -1; }
+  if (add_epoll(epoll_fd_, timer_fd_, EPOLLIN | EPOLLET) < 0) { std::perror("epoll_ctl add timer"); return -1; }
   return 0;
 }
 
@@ -383,14 +383,18 @@ int Server::loop() {
           if (cfd < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) break; std::perror("accept"); break; }
           set_nonblocking(cfd);
           int one = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-          add_epoll(epoll_fd_, cfd, EPOLLIN | EPOLLRDHUP | EPOLLHUP);
+          add_epoll(epoll_fd_, cfd, EPOLLIN | EPOLLET | EPOLLRDHUP | EPOLLHUP);
           conns.emplace(cfd, Conn{cfd, std::string(), std::vector<std::string>{}, 0, 0, RespParser{}, false});
         }
         continue;
       }
 
       if (fd == timer_fd_) {
-        uint64_t ticks; ssize_t _r = ::read(timer_fd_, &ticks, sizeof(ticks)); (void)_r;
+        while (true) {
+          uint64_t ticks; ssize_t _r = ::read(timer_fd_, &ticks, sizeof(ticks));
+          if (_r < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) break; else break; }
+          if (_r == 0) break;
+        }
         g_store.expireScanStep(64);
         continue;
       }
@@ -496,16 +500,16 @@ int Server::loop() {
               enqueue_out(rc, std::move(off));
               enqueue_out(rc, std::move(cmd));
             }
-            if (has_pending(rc)) { mod_epoll(epoll_fd_, rc.fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLHUP); }
+            if (has_pending(rc)) { mod_epoll(epoll_fd_, rc.fd, EPOLLIN | EPOLLET | EPOLLOUT | EPOLLRDHUP | EPOLLHUP); }
           }
           g_repl_queue.clear();
         }
-        if (has_pending(c)) { mod_epoll(epoll_fd_, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLHUP); }
+        if (has_pending(c)) { mod_epoll(epoll_fd_, fd, EPOLLIN | EPOLLET | EPOLLOUT | EPOLLRDHUP | EPOLLHUP); }
       }
 
       if (ev & EPOLLOUT) {
         while (has_pending(c)) {
-          const size_t max_iov = 16;
+          const size_t max_iov = 64;
           struct iovec iov[max_iov];
           int iovcnt = 0;
           size_t idx = c.out_iov_idx;

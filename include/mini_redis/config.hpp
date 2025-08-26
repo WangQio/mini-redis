@@ -11,6 +11,11 @@ struct AofOptions {
   AofMode mode = AofMode::kEverySec;
   std::string dir = "./data";
   std::string filename = "appendonly.aof";
+  // tunables
+  size_t batch_bytes = 256 * 1024;   // 每批聚合写入的目标字节数
+  int batch_wait_us = 1500;          // 聚合等待上限（微秒）
+  size_t prealloc_bytes = 64 * 1024 * 1024; // 初始预分配大小
+  int sync_interval_ms = 1000;       // everysec 实际同步周期（毫秒），可调平滑尾延迟
 };
 
 struct RdbOptions {
