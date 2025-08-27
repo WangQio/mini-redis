@@ -33,10 +33,13 @@ class RespParser {
   // Try parse one full value. Return std::nullopt if incomplete; on error, returns value with type kError and bulk set to error msg
   std::optional<RespValue> tryParseOne();
 
+  // Try parse one full value and also return the raw RESP bytes consumed
+  std::optional<std::pair<RespValue, std::string>> tryParseOneWithRaw();
+
  private:
   // parse helpers
   bool parseLine(size_t& pos, std::string& out_line);
-  bool parseInteger(size_t& pos, long long& out_value);
+  bool parseInteger(size_t& pos, int64_t& out_value);
   bool parseBulkString(size_t& pos, RespValue& out);
   bool parseSimple(size_t& pos, RespType t, RespValue& out);
   bool parseArray(size_t& pos, RespValue& out);
@@ -50,7 +53,7 @@ std::string respSimpleString(std::string_view s);
 std::string respError(std::string_view s);
 std::string respBulk(std::string_view s);
 std::string respNullBulk();
-std::string respInteger(long long v);
+std::string respInteger(int64_t v);
 
 }  // namespace mini_redis
 
