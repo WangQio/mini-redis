@@ -1,7 +1,14 @@
+/**
+ * 创建者：程序员老廖
+ * 日期：2025年8月12日
+ */
+
 #include "mini_redis/kv.hpp"
 
 #include <chrono>
 #include <algorithm>
+#include <optional>
+#include <iterator>
 #include <cstdlib>
 
 namespace mini_redis
@@ -196,6 +203,7 @@ namespace mini_redis
     if (isExpired(it->second, now_ms))
     {
       map_.erase(it);
+      expire_index_.erase(key);
     }
   }
 
@@ -207,6 +215,7 @@ namespace mini_redis
     if (isExpired(it->second, now_ms))
     {
       hmap_.erase(it);
+      expire_index_.erase(key);
     }
   }
 
@@ -218,6 +227,7 @@ namespace mini_redis
     if (isExpired(it->second, now_ms))
     {
       zmap_.erase(it);
+      expire_index_.erase(key);
     }
   }
 
@@ -230,6 +240,7 @@ namespace mini_redis
       expire_at = nowMs() + *ttl_ms;
     }
     map_[key] = ValueRecord{value, expire_at};
+    if (expire_at >= 0) expire_index_[key] = expire_at; else expire_index_.erase(key);
     return true;
   }
 
@@ -237,6 +248,10 @@ namespace mini_redis
   {
     std::lock_guard<std::mutex> lk(mu_);
     map_[key] = ValueRecord{value, expire_at_ms};
+    if (expire_at_ms >= 0)
+    {
+      expire_index_[key] = expire_at_ms;
+    }
     return true;
   }
 
@@ -271,6 +286,7 @@ namespace mini_redis
       if (it != map_.end())
       {
         map_.erase(it);
+        expire_index_.erase(k);
         ++removed;
       }
     }
@@ -288,9 +304,11 @@ namespace mini_redis
     if (ttl_seconds < 0)
     {
       it->second.expire_at_ms = -1;
+      expire_index_.erase(key);
       return true;
     }
     it->second.expire_at_ms = now + ttl_seconds * 1000;
+    expire_index_[key] = it->second.expire_at_ms;
     return true;
   }
 
@@ -313,55 +331,31 @@ namespace mini_redis
   int KeyValueStore::expireScanStep(int max_steps)
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (map_.empty() || max_steps <= 0)
-      return 0;
-    if (scan_it_ == map_.end())
-      scan_it_ = map_.begin();
+    if (max_steps <= 0 || expire_index_.empty()) return 0;
     int removed = 0;
     int64_t now = nowMs();
-    for (int i = 0; i < max_steps && scan_it_ != map_.end(); ++i)
+    // random starting point
+    auto it = expire_index_.begin();
+    std::advance(it, static_cast<long>(std::rand() % expire_index_.size())) ;
+    for (int i = 0; i < max_steps && !expire_index_.empty(); ++i)
     {
-      auto it = scan_it_++;
-      if (isExpired(it->second, now))
+      if (it == expire_index_.end()) it = expire_index_.begin();
+      const std::string key = it->first;
+      int64_t when = it->second;
+      if (when >= 0 && now >= when)
       {
-        map_.erase(it);
+        // remove from all maps
+        map_.erase(key);
+        hmap_.erase(key);
+        zmap_.erase(key);
+        it = expire_index_.erase(it);
         ++removed;
       }
-    }
-    if (scan_it_ == map_.end() && !map_.empty())
-      scan_it_ = map_.begin();
-    // scan hash as well
-    if (hmap_.empty())
-      return removed;
-    if (hscan_it_ == hmap_.end())
-      hscan_it_ = hmap_.begin();
-    for (int i = 0; i < max_steps && hscan_it_ != hmap_.end(); ++i)
-    {
-      auto it = hscan_it_++;
-      if (isExpired(it->second, now))
+      else
       {
-        hmap_.erase(it);
-        ++removed;
+        ++it;
       }
     }
-    if (hscan_it_ == hmap_.end() && !hmap_.empty())
-      hscan_it_ = hmap_.begin();
-    // scan zset
-    if (zmap_.empty())
-      return removed;
-    if (zscan_it_ == zmap_.end())
-      zscan_it_ = zmap_.begin();
-    for (int i = 0; i < max_steps && zscan_it_ != zmap_.end(); ++i)
-    {
-      auto it = zscan_it_++;
-      if (isExpired(it->second, now))
-      {
-        zmap_.erase(it);
-        ++removed;
-      }
-    }
-    if (zscan_it_ == zmap_.end() && !zmap_.empty())
-      zscan_it_ = zmap_.begin();
     return removed;
   }
 
@@ -525,6 +519,10 @@ namespace mini_redis
     if (it == hmap_.end())
       return false;
     it->second.expire_at_ms = expire_at_ms;
+    if (expire_at_ms >= 0)
+      expire_index_[key] = expire_at_ms;
+    else
+      expire_index_.erase(key);
     return true;
   }
 
@@ -706,6 +704,10 @@ namespace mini_redis
     if (it == zmap_.end())
       return false;
     it->second.expire_at_ms = expire_at_ms;
+    if (expire_at_ms >= 0)
+      expire_index_[key] = expire_at_ms;
+    else
+      expire_index_.erase(key);
     return true;
   }
 

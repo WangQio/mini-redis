@@ -1,3 +1,8 @@
+/**
+ * 创建者：程序员老廖
+ * 日期：2025年8月12日
+ */
+
 #pragma once
 
 #include <cstdint>
@@ -115,6 +120,8 @@ namespace mini_redis
     std::unordered_map<std::string, HashRecord>::iterator hscan_it_ = hmap_.end();
     std::unordered_map<std::string, ZSetRecord> zmap_;
     std::unordered_map<std::string, ZSetRecord>::iterator zscan_it_ = zmap_.end();
+    // Unified expire index for active expiration sampling
+    std::unordered_map<std::string, int64_t> expire_index_;
     mutable std::mutex mu_;
   };
 

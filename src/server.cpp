@@ -1,3 +1,8 @@
+/**
+ * 创建者：程序员老廖
+ * 日期：2025年8月12日
+ */
+
 #include "mini_redis/server.hpp"
 
 #include "mini_redis/resp.hpp"
@@ -169,6 +174,76 @@ namespace mini_redis
     return c.out_iov_idx < c.out_chunks.size() || (c.out_iov_idx == c.out_chunks.size() && c.out_offset != 0);
   }
 
+  // Try to flush pending output immediately without waiting for EPOLLOUT.
+  static void try_flush_now(int fd, Conn &c, uint32_t &ev)
+  {
+    while (has_pending(c))
+    {
+      const size_t max_iov = 64;
+      struct iovec iov[max_iov];
+      int iovcnt = 0;
+      size_t idx = c.out_iov_idx;
+      size_t off = c.out_offset;
+      while (idx < c.out_chunks.size() && iovcnt < (int)max_iov)
+      {
+        const std::string &s = c.out_chunks[idx];
+        const char *base = s.data();
+        size_t len = s.size();
+        if (off >= len)
+        {
+          ++idx;
+          off = 0;
+          continue;
+        }
+        iov[iovcnt].iov_base = (void *)(base + off);
+        iov[iovcnt].iov_len = len - off;
+        ++iovcnt;
+        ++idx;
+        off = 0;
+      }
+      if (iovcnt == 0)
+        break;
+      ssize_t w = ::writev(fd, iov, iovcnt);
+      if (w > 0)
+      {
+        size_t rem = (size_t)w;
+        while (rem > 0 && c.out_iov_idx < c.out_chunks.size())
+        {
+          std::string &s = c.out_chunks[c.out_iov_idx];
+          size_t avail = s.size() - c.out_offset;
+          if (rem < avail)
+          {
+            c.out_offset += rem;
+            rem = 0;
+          }
+          else
+          {
+            rem -= avail;
+            c.out_offset = 0;
+            ++c.out_iov_idx;
+          }
+        }
+        if (c.out_iov_idx >= c.out_chunks.size())
+        {
+          c.out_chunks.clear();
+          c.out_iov_idx = 0;
+          c.out_offset = 0;
+        }
+      }
+      else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+      {
+        // need EPOLLOUT to continue later
+        break;
+      }
+      else
+      {
+        std::perror("writev");
+        ev |= EPOLLRDHUP;
+        break;
+      }
+    }
+  }
+
   static inline void enqueue_out(Conn &c, std::string s)
   {
     if (!s.empty())
@@ -232,16 +307,69 @@ namespace mini_redis
     }
     if (cmd == "SET")
     {
-      if (v.array.size() != 3)
+      if (v.array.size() < 3)
         return respError("ERR wrong number of arguments for 'SET'");
       if (v.array[1].type != RespType::kBulkString || v.array[2].type != RespType::kBulkString)
         return respError("ERR syntax");
-      g_store.set(v.array[1].bulk, v.array[2].bulk);
+      std::optional<int64_t> ttl_ms;
+      // minimal options support: EX seconds or PX milliseconds
+      size_t i = 3;
+      while (i < v.array.size())
+      {
+        if (v.array[i].type != RespType::kBulkString)
+          return respError("ERR syntax");
+        std::string opt;
+        opt.reserve(v.array[i].bulk.size());
+        for (char ch : v.array[i].bulk) opt.push_back(static_cast<char>(::toupper(ch)));
+        if (opt == "EX")
+        {
+          if (i + 1 >= v.array.size() || v.array[i + 1].type != RespType::kBulkString)
+            return respError("ERR syntax");
+          try {
+            int64_t sec = std::stoll(v.array[i + 1].bulk);
+            if (sec < 0) return respError("ERR invalid expire time in SET");
+            ttl_ms = sec * 1000;
+          } catch (...) { return respError("ERR value is not an integer or out of range"); }
+          i += 2;
+          continue;
+        }
+        else if (opt == "PX")
+        {
+          if (i + 1 >= v.array.size() || v.array[i + 1].type != RespType::kBulkString)
+            return respError("ERR syntax");
+          try {
+            int64_t ms = std::stoll(v.array[i + 1].bulk);
+            if (ms < 0) return respError("ERR invalid expire time in SET");
+            ttl_ms = ms;
+          } catch (...) { return respError("ERR value is not an integer or out of range"); }
+          i += 2;
+          continue;
+        }
+        else
+        {
+          // unsupported option for now
+          return respError("ERR syntax");
+        }
+      }
+      g_store.set(v.array[1].bulk, v.array[2].bulk, ttl_ms);
       if (raw)
         g_aof.appendRaw(*raw);
       else
-        g_aof.appendCommand({"SET", v.array[1].bulk, v.array[2].bulk});
-      g_repl_queue.push_back({"SET", v.array[1].bulk, v.array[2].bulk});
+      {
+        std::vector<std::string> parts;
+        parts.reserve(v.array.size());
+        for (const auto &e : v.array)
+          parts.push_back(e.bulk);
+        g_aof.appendCommand(parts);
+      }
+      // replicate original args
+      {
+        std::vector<std::string> parts;
+        parts.reserve(v.array.size());
+        for (const auto &e : v.array)
+          parts.push_back(e.bulk);
+        g_repl_queue.push_back(std::move(parts));
+      }
       return respSimpleString("OK");
     }
     if (cmd == "GET")
@@ -754,7 +882,8 @@ namespace mini_redis
           continue;
         Conn &c = it->second;
 
-        if (ev & (EPOLLRDHUP | EPOLLHUP))
+        // Immediate close only on EPOLLHUP or EPOLLERR; defer EPOLLRDHUP until after flushing replies
+        if ((ev & EPOLLHUP) || (ev & EPOLLERR))
         {
           epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
           close(fd);
@@ -881,6 +1010,8 @@ namespace mini_redis
                 }
               }
               enqueue_out(c, handle_command(v, &raw));
+              // try immediate flush so pipe client can receive replies without waiting
+              try_flush_now(fd, c, ev);
             }
           }
           // Broadcast any replication commands to replicas
@@ -912,6 +1043,14 @@ namespace mini_redis
           if (has_pending(c))
           {
             mod_epoll(epoll_fd_, fd, EPOLLIN | EPOLLET | EPOLLOUT | EPOLLRDHUP | EPOLLHUP);
+          }
+          // If peer half-closed and nothing pending, close now
+          if ((ev & EPOLLRDHUP) && !has_pending(c))
+          {
+            epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+            close(fd);
+            conns.erase(it);
+            continue;
           }
         }
 
@@ -984,6 +1123,13 @@ namespace mini_redis
           if (!has_pending(c))
           {
             mod_epoll(epoll_fd_, fd, EPOLLIN | EPOLLRDHUP | EPOLLHUP);
+            if (ev & EPOLLRDHUP)
+            {
+              epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+              close(fd);
+              conns.erase(it);
+              continue;
+            }
           }
         }
       }
