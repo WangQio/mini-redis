@@ -1,8 +1,3 @@
-/**
- * 创建者：程序员老廖
- * 日期：2025年8月12日
- */
-
 #include "mini_redis/rdb.hpp"
 
 #include "mini_redis/kv.hpp"
@@ -25,29 +20,42 @@ namespace mini_redis
       return dir + file;
     return dir + "/" + file;
   }
-
+  /*
+    工具函数：path ()（复用路径拼接逻辑）
+    设计对齐：和 AofLogger::path() 复用 joinPath()，保证路径处理的统一性（比如 ./data/dump.rdb）；
+    核心作用：封装配置中的 dir + filename，对外隐藏路径拼接细节。
+  */
   std::string Rdb::path() const { return joinPath(opts_.dir, opts_.filename); }
 
+  //save ()：生成 RDB 快照（核心写逻辑）:save() 的核心是 “遍历全量数据 → 按自定义文本格式写入文件”，分 4 个步骤
   bool Rdb::save(const KeyValueStore &store, std::string &err) const
   {
+    //步骤 1：初始化检查 + 文件打开
+    //核心逻辑：启用 RDB 时才执行，创建目录 + 打开文件（O_TRUNC 清空旧快照，避免残留数据）。
     if (!opts_.enabled)
       return true;
     std::error_code ec;
-    std::filesystem::create_directories(opts_.dir, ec);
-    int fd = ::open(path().c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    std::filesystem::create_directories(opts_.dir, ec); // 创建目录
+    int fd = ::open(path().c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);// 清空旧文件
     if (fd < 0)
     {
       err = "open rdb failed";
       return false;
     }
-    auto snap_str = store.snapshot();
-    auto snap_hash = store.snapshotHash();
-    auto snap_zset = store.snapshotZSet();
+    //步骤 2：获取全量快照（所有数据类型）
+    auto snap_str = store.snapshot(); // String 全量快照
+    auto snap_hash = store.snapshotHash();// Hash 全量快照
+    auto snap_zset = store.snapshotZSet();// ZSet 全量快照
+    //核心设计：通过 KeyValueStore 的快照接口，一次性获取所有数据的最终状态（这是 RDB 比 AOF 高效的关键）。
     // MRDB2
     // Header: MRDB2\n
     // Strings: STR count\n then per line: klen key vlen value expire_ms\n
     // Hash: HASH count\n then per hash: klen key expire_ms num_fields\n then num_fields lines: flen field vlen value\n
     // ZSet: ZSET count\n then per zset: klen key expire_ms num_items\n then num_items lines: score member_len member\n
+
+    //步骤 3：写入 RDB 头部（版本标识）:MRDB2 是自定义的 “魔数”，用于标识 RDB 文件版本：
+    //支持 String/Hash/ZSet 多类型；
+    //对齐 Redis：Redis 原生 RDB 头部是 "REDIS" + 版本号（比如 "REDIS0009"），作用完全一致。
     std::string header = std::string("MRDB2\n");
     if (::write(fd, header.data(), header.size()) < 0)
     {
@@ -55,20 +63,30 @@ namespace mini_redis
       err = "write hdr";
       return false;
     }
-    // STR section
-    std::string line = std::string("STR ") + std::to_string(snap_str.size()) + "\n";
+    // 步骤 4：按数据类型分节写入（核心格式）
+    // String 类型写入
+    // 写入 String 总数
+    std::string line = std::string("STR") + std::to_string(snap_str.size()) + "\n";
     if (::write(fd, line.data(), line.size()) < 0)
     {
       ::close(fd);
       err = "write str cnt";
       return false;
     }
+    // 逐行写入每个String数据
     for (const auto &kv : snap_str)
     {
       const std::string &k = kv.first;
       const ValueRecord &r = kv.second;
+      // 格式：klen key vlen value expire_ms\n
       std::string rec;
-      rec.append(std::to_string(k.size())).append(" ").append(k).append(" ").append(std::to_string(r.value.size())).append(" ").append(r.value).append(" ").append(std::to_string(r.expire_at_ms)).append("\n");
+      //核心设计：记录 “键长度 + 键内容”—— 避免键包含空格时解析出错（比如键是 "user name"，长度能准确定位边界）。
+      rec.append(std::to_string(k.size()))  // 键长度
+      .append(" ").append(k)                // 键内容
+      .append(" ").append(std::to_string(r.value.size())) // 值长度
+      .append(" ").append(r.value)                        // 值内容
+      .append(" ").append(std::to_string(r.expire_at_ms)) // 过期时间
+      .append("\n");
       if (::write(fd, rec.data(), rec.size()) < 0)
       {
         ::close(fd);
@@ -141,20 +159,29 @@ namespace mini_redis
         }
       }
     }
-    ::fsync(fd);
+    //步骤 5：刷盘 + 关闭文件 核心设计：fsync 保证快照写入后立即落盘，避免进程退出导致快照丢失。
+    ::fsync(fd); // 强制刷盘，保证数据落盘
     ::close(fd);
     return true;
   }
 
+  /*
+    3. load ()：加载 RDB 快照（核心读逻辑）
+    load() 的核心是 “读取文件 → 按格式解析 → 恢复到 KeyValueStore”，分 5 个步骤：
+  */
   bool Rdb::load(KeyValueStore &store, std::string &err) const
   {
     if (!opts_.enabled)
       return true;
+    //步骤 1：文件打开 + 读取全量内容
     int fd = ::open(path().c_str(), O_RDONLY);
     if (fd < 0)
-      return true; // no file is fine
+      return true; // 文件不存在，直接返回（非错误）
+    
+    // 读取整个文件到内存（文本格式适合一次性读取）
+    //简化设计：一次性读取整个文件到内存（适合小数据集），Redis 原生会流式解析（适合大数据集）。
     std::string data;
-    data.resize(1 << 20);
+    data.resize(1 << 20);// 1MB 缓冲区
     std::string file;
     while (true)
     {
@@ -171,6 +198,9 @@ namespace mini_redis
     }
     ::close(fd);
     size_t pos = 0;
+
+    //步骤 2：工具函数：readLine () + nextTok ()（解析文本）
+    // 按行读取
     auto readLine = [&](std::string &out) -> bool
     { size_t e = file.find('\n', pos); if (e==std::string::npos) return false; out.assign(file.data()+pos, e-pos); pos=e+1; return true; };
     std::string line;
@@ -196,6 +226,8 @@ namespace mini_redis
           return false;
         }
         size_t p = 0;
+        // 按空格分割字段（处理多余空格）
+        //核心作用：文本格式解析的基础 —— 按行分割、按空格分割字段，处理多余空格，保证解析准确性
         auto nextTok = [&](std::string &tok) -> bool
         { size_t s = p; while (s < line.size() && line[s]==' ') ++s; size_t q = line.find(' ', s); if (q == std::string::npos) { tok = line.substr(s); p = line.size(); return true; } tok = line.substr(s, q-s); p = q+1; return true; };
         std::string key_len_s;
@@ -220,7 +252,7 @@ namespace mini_redis
       err = "bad magic";
       return false;
     }
-    // STR section
+    //步骤 3：版本兼容处理（MRDB1 → MRDB2） 设计亮点：支持版本兼容，这是生产级程序的必备逻辑（Redis 原生也支持多版本 RDB 兼容）。
     if (!readLine(line))
     {
       err = "no str section";
